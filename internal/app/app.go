@@ -859,9 +859,10 @@ func Serve(ctx context.Context, path string, w io.Writer, stdio bool) error {
 			return upstream.Connect(ctx, name, cfg, opts)
 		},
 	}
+	// The pool is filled now; its watchers start only once the front door
+	// exists (startWatchers), because a watcher may republish at once.
 	for _, up := range ups {
 		live.ups[up.Namespace()] = up
-		live.watchSession(up.Namespace(), up)
 	}
 	for name, cfg := range f.Backends {
 		live.cfgs[name] = cfg
@@ -877,6 +878,7 @@ func Serve(ctx context.Context, path string, w io.Writer, stdio bool) error {
 	if stdio {
 		srv := frontdoor.NewBare(res, sink, live.meta())
 		live.fd = srv
+		live.startWatchers(ups)
 		go live.watch(ctx)
 		fmt.Fprintf(w, "toolhost %s serving %s over stdio (audit: %s, watching config)\n",
 			core.Version, toolCount(len(res.Tools)), f.AuditLog)
@@ -889,6 +891,7 @@ func Serve(ctx context.Context, path string, w io.Writer, stdio bool) error {
 		return err
 	}
 	live.fd = srv
+	live.startWatchers(ups)
 	go live.watch(ctx)
 
 	httpSrv := &http.Server{Addr: f.Listen, Handler: srv.Handler()}
@@ -1443,17 +1446,55 @@ func (l *liveSet) reportCallError(up core.Upstream, err error) {
 	l.signalDeath(deadSig{name: up.Namespace(), up: up, err: err})
 }
 
-// watchSession turns a session's natural end into a reconnect request.
-// Upstreams that can't report liveness simply don't get the watcher —
-// they still reconnect on config reload.
+// startWatchers watches the boot sessions. Serve calls it only after the
+// front door and the session pool are in place: a backend can change its
+// tools while its siblings are still connecting, and that refresh is
+// already queued when its watcher starts, so the watcher republishes at
+// once — and republish reads the pool and reloads the front door.
+func (l *liveSet) startWatchers(ups []core.Upstream) {
+	for _, up := range ups {
+		l.watchSession(up.Namespace(), up)
+	}
+}
+
+// watchSession turns a session's natural end into a reconnect request and
+// its inventory-change signal into a re-resolve. Upstreams that can't report
+// liveness simply don't get the death watcher — they still reconnect on
+// config reload; upstreams without a change signal keep their boot inventory.
 func (l *liveSet) watchSession(name string, up core.Upstream) {
-	w, ok := up.(interface{ Wait() error })
+	var done <-chan struct{}
+	if w, ok := up.(interface{ Wait() error }); ok {
+		doneCh := make(chan struct{})
+		done = doneCh
+		go func() {
+			err := w.Wait()
+			close(doneCh)
+			l.signalDeath(deadSig{name: name, up: up, err: err})
+		}()
+	}
+	c, ok := up.(interface{ ToolsChanged() <-chan struct{} })
 	if !ok {
 		return
 	}
 	go func() {
-		err := w.Wait()
-		l.signalDeath(deadSig{name: name, up: up, err: err})
+		changed := c.ToolsChanged()
+		for {
+			select {
+			case _, open := <-changed:
+				if !open {
+					return
+				}
+				l.mu.Lock()
+				// Identity-check like a death signal: a replaced session's
+				// late inventory refresh must not publish over its successor.
+				if l.ups[name] == up {
+					l.republish()
+				}
+				l.mu.Unlock()
+			case <-done:
+				return
+			}
+		}
 	}()
 }
 

@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -33,6 +34,11 @@ import (
 // maxDiscoveryItems bounds a single backend's tool list so a malfunctioning
 // or malicious server can't stream synthetic pages indefinitely.
 const maxDiscoveryItems = 10000
+
+// inventoryRefreshTimeout bounds one notification-driven re-list. The
+// gateway context doesn't reach upstream notifications, so every refresh
+// needs its own deadline.
+const inventoryRefreshTimeout = 30 * time.Second
 
 // Options carries the cross-cutting things a connect needs that config
 // doesn't know: where tokens persist and whether a flow may open a browser.
@@ -68,10 +74,111 @@ func (o *Options) DefaultCallTimeout() time.Duration {
 type Backend struct {
 	namespace   string
 	session     *mcp.ClientSession
-	tools       []*mcp.Tool
+	inventory   *toolInventory
 	passthrough bool
 	callTimeout time.Duration
 	opts        *Options
+}
+
+// toolInventory is the backend's mutable view of the upstream's tools.
+// The slice is only ever replaced, never edited, and inventory installs are
+// serialised with re-lists so a stale boot-time list can't overwrite a newer
+// notification-driven one. changed carries an edge-triggered signal after a
+// successful refresh; it is deliberately never closed (sends must never
+// panic), so consumers tie its lifetime to Wait().
+type toolInventory struct {
+	mu      sync.RWMutex
+	tools   []*mcp.Tool
+	changed chan struct{}
+
+	session atomic.Pointer[mcp.ClientSession]
+	listMu  sync.Mutex
+
+	relistMu  sync.Mutex
+	relisting bool
+	pending   bool
+}
+
+func newToolInventory() *toolInventory {
+	return &toolInventory{changed: make(chan struct{}, 1)}
+}
+
+func (i *toolInventory) snapshot() []*mcp.Tool {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return append([]*mcp.Tool(nil), i.tools...)
+}
+
+func (i *toolInventory) install(tools []*mcp.Tool) {
+	i.mu.Lock()
+	i.tools = append([]*mcp.Tool(nil), tools...)
+	i.mu.Unlock()
+}
+
+// fetch serialises whole inventory reads AND installs. If a boot list and
+// a notification refresh race, whichever starts second reads after the
+// first finished and installs after it — a stale earlier response can never
+// overwrite the newer inventory.
+func (i *toolInventory) fetch(ctx context.Context, session *mcp.ClientSession) error {
+	i.listMu.Lock()
+	defer i.listMu.Unlock()
+	tools, err := listAllTools(ctx, session)
+	if err != nil {
+		return err
+	}
+	i.install(tools)
+	return nil
+}
+
+// noteChanged queues one refresh. At most one re-list is in flight plus one
+// pending: a burst of list_changed notifications coalesces instead of
+// spawning an unbounded queue of readers.
+func (i *toolInventory) noteChanged(session *mcp.ClientSession) {
+	if session != nil {
+		i.session.Store(session)
+	}
+	i.relistMu.Lock()
+	if i.relisting {
+		i.pending = true
+		i.relistMu.Unlock()
+		return
+	}
+	i.relisting = true
+	i.relistMu.Unlock()
+	go i.relistLoop()
+}
+
+func (i *toolInventory) relistLoop() {
+	for {
+		i.relistOnce()
+		i.relistMu.Lock()
+		if !i.pending {
+			i.relisting = false
+			i.relistMu.Unlock()
+			return
+		}
+		i.pending = false
+		i.relistMu.Unlock()
+	}
+}
+
+func (i *toolInventory) relistOnce() {
+	session := i.session.Load()
+	if session == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), inventoryRefreshTimeout)
+	err := i.fetch(ctx, session)
+	cancel()
+	if err != nil {
+		// A broken session is reported through Wait() and reconnected; keep
+		// the last good inventory rather than inventing an empty one.
+		return
+	}
+	select {
+	case i.changed <- struct{}{}:
+	default:
+	}
 }
 
 // Passthrough reports whether this upstream is a federated gateway — its
@@ -95,18 +202,27 @@ func Connect(ctx context.Context, name string, cfg *config.Backend, opts *Option
 		return nil, fmt.Errorf("backend %q: %w", name, err)
 	}
 
+	inventory := newToolInventory()
 	client := mcp.NewClient(&mcp.Implementation{
 		Name:    "toolhost-upstream",
 		Version: core.Version,
-	}, nil)
+	}, &mcp.ClientOptions{
+		ToolListChangedHandler: func(_ context.Context, req *mcp.ToolListChangedRequest) {
+			var session *mcp.ClientSession
+			if req != nil {
+				session, _ = req.GetSession().(*mcp.ClientSession)
+			}
+			inventory.noteChanged(session)
+		},
+	})
 
 	session, err := client.Connect(ctx, transport, nil)
 	if err != nil {
 		return nil, fmt.Errorf("backend %q: connect: %w", name, err)
 	}
 
-	tools, err := listAllTools(ctx, session)
-	if err != nil {
+	inventory.session.Store(session)
+	if err := inventory.fetch(ctx, session); err != nil {
 		_ = session.Close()
 		return nil, fmt.Errorf("backend %q: list tools: %w", name, err)
 	}
@@ -118,12 +234,20 @@ func Connect(ctx context.Context, name string, cfg *config.Backend, opts *Option
 	if cfg.CallTimeout != "" {
 		timeout, _ = time.ParseDuration(cfg.CallTimeout)
 	}
-	return &Backend{namespace: name, session: session, tools: tools,
+	return &Backend{namespace: name, session: session, inventory: inventory,
 		passthrough: cfg.Passthrough, callTimeout: timeout, opts: opts}, nil
 }
 
-func (b *Backend) Namespace() string  { return b.namespace }
-func (b *Backend) Tools() []*mcp.Tool { return b.tools }
+func (b *Backend) Namespace() string { return b.namespace }
+
+// Tools returns the current inventory. It is safe for concurrent use: a
+// list_changed refresh swaps the whole slice under the inventory lock.
+func (b *Backend) Tools() []*mcp.Tool { return b.inventory.snapshot() }
+
+// ToolsChanged carries an edge-triggered signal after the inventory refresh
+// installed a new list. The channel is never closed; consumers tied to the
+// backend's lifetime should also select on Wait(), as watchSession does.
+func (b *Backend) ToolsChanged() <-chan struct{} { return b.inventory.changed }
 
 func (b *Backend) Call(ctx context.Context, tool string, args json.RawMessage) (*mcp.CallToolResult, error) {
 	dctx, cancel := detached(ctx)

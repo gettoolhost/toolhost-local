@@ -294,7 +294,8 @@ func (v verbRegistry) AddTool(t *mcp.Tool, h mcp.ToolHandler) {
 }
 
 // Reload swaps the served tool set in place: tools removed or re-pointed at
-// a reconnected upstream are unregistered, new ones added. The SDK emits
+// a reconnected upstream are unregistered, new ones added, and same-upstream
+// tools whose definitions changed are replaced. The SDK emits
 // notifications/tools/list_changed to subscribed modern clients and legacy
 // stateful sessions, so they can see the new surface without reconnecting.
 func (s *Server) Reload(res *core.Resolution) {
@@ -306,9 +307,15 @@ func (s *Server) Reload(res *core.Resolution) {
 		want[rt.Qualified] = rt
 	}
 	var drop []string
+	changed := map[string]bool{}
 	for name, cur := range s.live {
-		if n, ok := want[name]; !ok || n.Upstream != cur.Upstream {
+		n, ok := want[name]
+		if !ok || n.Upstream != cur.Upstream {
 			drop = append(drop, name)
+			continue
+		}
+		if toolDefinitionChanged(n.Tool, cur.Tool) {
+			changed[name] = true
 		}
 	}
 	if len(drop) > 0 {
@@ -318,10 +325,25 @@ func (s *Server) Reload(res *core.Resolution) {
 		}
 	}
 	for name, rt := range want {
-		if _, ok := s.live[name]; !ok {
+		if _, ok := s.live[name]; !ok || changed[name] {
+			// AddTool replaces a same-name registration, so a definition
+			// change never leaves a removal-shaped gap in the surface.
 			s.addTool(rt)
 		}
 	}
+}
+
+// toolDefinitionChanged compares the whole wire definition. A live upstream
+// can keep both its session and a tool's name while changing the contract or
+// the description clients were shown; treating only upstream identity as
+// change would leave the stale definition registered forever.
+func toolDefinitionChanged(a, b *mcp.Tool) bool {
+	aj, aerr := json.Marshal(a)
+	bj, berr := json.Marshal(b)
+	if aerr != nil || berr != nil {
+		return true // unmarshallable is unverifiable — replace rather than serve stale
+	}
+	return string(aj) != string(bj)
 }
 
 // addMetaTools registers the gateway__* control plane — five verbs, one
