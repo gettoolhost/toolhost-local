@@ -5,33 +5,78 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+# Superseded PR runs cancel; a push to main always finishes.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  gate:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [macos-latest, ubuntu-latest]
+  checks:
+    # Static gates run once, not per OS.
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: "1.26.2"
+          go-version-file: go.mod
       - name: gofmt
         run: |
           files=$(gofmt -l .)
           if [ -n "$files" ]; then echo "not gofmt-clean: $files"; exit 1; fi
       - run: go vet ./...
+      - run: go mod verify
+      - name: go mod tidy
+        run: |
+          go mod tidy
+          if ! git diff --exit-code -- go.mod go.sum; then
+            echo "go.mod/go.sum are not tidy — run go mod tidy"
+            exit 1
+          fi
       - run: go build ./...
-      - run: go test ./... -count=1
+
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            goflags: "-race"
+          - os: macos-latest
+            goflags: ""
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+      - name: go test
+        run: go test ./... -count=1 ${{ matrix.goflags }}
+        env:
+          TOOLHOST_HOME: ${{ runner.temp }}/toolhost-home
+
+  vuln:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1.1.0
+        with:
+          # The action defaults go-version-input to "stable", and setup-go
+          # prefers go-version over go-version-file, so clear it to honor go.mod.
+          go-version-input: ""
+          go-version-file: go.mod
+          repo-checkout: false
 
   windows-build:
     # Build+vet only: `install` is unix-only and the suite has unix
     # assumptions, but the binary ships for windows so it must compile.
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: "1.26.2"
+          go-version-file: go.mod
       - run: go vet ./...
       - run: go build ./...

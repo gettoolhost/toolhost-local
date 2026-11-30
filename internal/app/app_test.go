@@ -76,13 +76,13 @@ func fixtureUpstream(t *testing.T) *httptest.Server {
 	})
 	srv.AddTool(&mcp.Tool{
 		Name:        "slow",
-		Description: "sleeps 3s — past any test call timeout",
+		Description: "sleeps 1s — past any test call timeout",
 		InputSchema: map[string]any{"type": "object"},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(3 * time.Second):
+		case <-time.After(1 * time.Second):
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "late"}}}, nil
 		}
 	})
@@ -621,7 +621,7 @@ func (s *stubUpstream) Call(context.Context, string, json.RawMessage) (*mcp.Call
 	return nil, fmt.Errorf("stub")
 }
 
-// call_timeout: the fixture's slow tool sleeps 3s — returning inside 2s
+// call_timeout: the fixture's slow tool sleeps 1s — returning inside 700ms
 // proves a bound fired. Three layers: the shared default, a per-backend
 // override, and the caller's own deadline (which must still win).
 func TestCallTimeout(t *testing.T) {
@@ -642,21 +642,21 @@ func TestCallTimeout(t *testing.T) {
 		t.Helper()
 		start := time.Now()
 		if _, err := b.Call(ctx, "slow", nil); err == nil {
-			t.Fatal("call to 30s-sleeping tool succeeded")
+			t.Fatal("call to 1s-sleeping tool succeeded")
 		}
 		return time.Since(start)
 	}
 
 	t.Run("default bound", func(t *testing.T) {
 		b := connect(t, "", 150*time.Millisecond)
-		if d := call(context.Background(), b); d > 2*time.Second {
+		if d := call(context.Background(), b); d > 700*time.Millisecond {
 			t.Fatalf("default call_timeout not enforced — call ran %v", d)
 		}
 	})
 
 	t.Run("per-backend override", func(t *testing.T) {
 		b := connect(t, "150ms", 30*time.Second)
-		if d := call(context.Background(), b); d > 2*time.Second {
+		if d := call(context.Background(), b); d > 700*time.Millisecond {
 			t.Fatalf("backend call_timeout ignored — call ran %v", d)
 		}
 	})
@@ -665,7 +665,7 @@ func TestCallTimeout(t *testing.T) {
 		b := connect(t, "", 30*time.Second)
 		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 		defer cancel()
-		if d := call(ctx, b); d > 2*time.Second {
+		if d := call(ctx, b); d > 700*time.Millisecond {
 			t.Fatalf("caller's tighter deadline lost to call_timeout — call ran %v", d)
 		}
 	})

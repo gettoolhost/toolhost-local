@@ -18,7 +18,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: "1.26.2"
+          go-version-file: go.mod
       - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
       # Release notes are written by hand when .github/release-notes/<tag>.md
       # exists; otherwise GitHub generates them from the merged PRs.
@@ -27,6 +27,11 @@ jobs:
         run: |
           f=".github/release-notes/${GITHUB_REF_NAME}.md"
           if [ -f "$f" ]; then echo "args=--release-notes=$f" >> "$GITHUB_OUTPUT"; fi
+      # A tag on a commit that fails tests must not release.
+      - name: go test
+        run: go test ./... -count=1
+        env:
+          TOOLHOST_HOME: ${{ runner.temp }}/toolhost-home
       - name: Build + draft release
         uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6
         with:
