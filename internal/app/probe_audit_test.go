@@ -94,8 +94,9 @@ func TestDirectCallToHiddenToolIsAudited(t *testing.T) {
 		t.Fatal(err)
 	}
 	live.fd.Reload(res)
-	if _, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "b__y"}); err == nil {
-		t.Fatal("precondition: b__y's upstream fails, so the call should error")
+	r, err = sess.CallTool(ctx, &mcp.CallToolParams{Name: "b__y"})
+	if err != nil || r == nil || !r.IsError {
+		t.Fatalf("precondition: b__y's upstream fails, so the call should be an isError result, err=%v res=%+v", err, r)
 	}
 	if got := sink.kinds("b__y"); len(got) != 1 || got[0] != core.EventToolCall {
 		t.Errorf("failed call to served b__y left records %v, want exactly [%s]", got, core.EventToolCall)

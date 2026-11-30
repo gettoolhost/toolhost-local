@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -228,27 +229,58 @@ func (s *Server) ServeConn(ctx context.Context, t mcp.Transport) error {
 	return err
 }
 
+// dispatch is the one upstream-call path shared by a registered tool and
+// gateway__call. Transport failure is evidence and a liveness signal inside
+// the gateway, but on the wire it is tool output: a protocol error would
+// hide the actionable explanation from the model.
+func (s *Server) dispatch(ctx context.Context, rt core.ResolvedTool, args json.RawMessage) (*mcp.CallToolResult, error) {
+	start := time.Now()
+	result, err := rt.Upstream.Call(ctx, rt.Origin, args)
+	elapsed := time.Since(start)
+	ev := core.Event{
+		TS:      start,
+		Kind:    core.EventToolCall,
+		Backend: rt.Upstream.Namespace(),
+		Tool:    rt.Qualified,
+		MS:      elapsed.Milliseconds(),
+	}
+	if err != nil {
+		ev.Err = err.Error()
+		if s.onCallErr != nil {
+			s.onCallErr(rt.Upstream, err)
+		}
+		s.sink.Record(ev)
+		return errResult(dispatchError(rt, err, elapsed)), nil
+	}
+	s.sink.Record(ev)
+	return result, nil
+}
+
+// roughly prints a wait the way a person would say it: "300ms" under a
+// second, whole seconds above, so a 60s call_timeout reads "60s", not
+// "1m0s" or "59.998s".
+func roughly(d time.Duration) string {
+	if d < time.Second {
+		return fmt.Sprintf("%dms", d.Round(10*time.Millisecond).Milliseconds())
+	}
+	return fmt.Sprintf("%ds", int64(d.Round(time.Second)/time.Second))
+}
+
+func dispatchError(rt core.ResolvedTool, err error, elapsed time.Duration) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Sprintf("%q timed out after %s — the backend may still be working", rt.Qualified, roughly(elapsed))
+	}
+	if errors.Is(err, context.Canceled) {
+		return fmt.Sprintf("%q was cancelled", rt.Qualified)
+	}
+	return fmt.Sprintf("%q failed — backend %q: %v", rt.Qualified, rt.Upstream.Namespace(), err)
+}
+
 // addTool registers one resolved tool; the handler closes over its upstream
 // so dispatch is wiring, not a lookup. live is updated under s.mu.
 func (s *Server) addTool(rt core.ResolvedTool) {
 	s.mcp.AddTool(rt.Tool, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		start := time.Now()
-		result, err := rt.Upstream.Call(ctx, rt.Origin, req.Params.Arguments)
-		ev := core.Event{
-			TS:      start,
-			Kind:    core.EventToolCall,
-			Backend: rt.Upstream.Namespace(),
-			Tool:    rt.Qualified,
-			MS:      time.Since(start).Milliseconds(),
-		}
-		if err != nil {
-			ev.Err = err.Error()
-			if s.onCallErr != nil {
-				s.onCallErr(rt.Upstream, err)
-			}
-		}
-		s.sink.Record(ev)
-		return result, err
+		return s.dispatch(ctx, rt, req.Params.Arguments)
 	})
 	s.live[rt.Qualified] = rt
 }
@@ -497,23 +529,7 @@ func (s *Server) addMetaTools(m *Meta) {
 				return errResult(fmt.Sprintf("unknown tool %q — try gateway__discover", a.Name)), nil
 			}
 		}
-		start := time.Now()
-		result, err := rt.Upstream.Call(ctx, rt.Origin, a.Arguments)
-		ev := core.Event{
-			TS:      start,
-			Kind:    core.EventToolCall,
-			Backend: rt.Upstream.Namespace(),
-			Tool:    rt.Qualified,
-			MS:      time.Since(start).Milliseconds(),
-		}
-		if err != nil {
-			ev.Err = err.Error()
-			if s.onCallErr != nil {
-				s.onCallErr(rt.Upstream, err)
-			}
-		}
-		s.sink.Record(ev)
-		return result, err
+		return s.dispatch(ctx, rt, a.Arguments)
 	})
 
 	srv.AddTool(&mcp.Tool{
