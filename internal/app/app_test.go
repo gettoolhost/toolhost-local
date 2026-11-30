@@ -290,7 +290,8 @@ func TestResolveSkipsUnwireableAndUnapproved(t *testing.T) {
 	// resolved nor skipped: it is simply never there.
 	ups := []core.Upstream{
 		&stubUpstream{ns: "a", tools: []*mcp.Tool{
-			{Name: "ok"}, {Name: "New Tool"}, {Name: "hidden"},
+			{Name: "ok", InputSchema: map[string]any{"type": "object"}},
+			{Name: "New Tool"}, {Name: "hidden"},
 		}},
 	}
 	res, err := core.Resolve(ups, map[string]bool{"a__ok": true, "a__New Tool": true}, nil, nil)
@@ -309,7 +310,11 @@ func TestResolveSkipsUnwireableAndUnapproved(t *testing.T) {
 // the surface as an unapproved one — invisible AND uncallable.
 func TestResolveEnabledSubset(t *testing.T) {
 	ups := []core.Upstream{
-		&stubUpstream{ns: "a", tools: []*mcp.Tool{{Name: "x"}, {Name: "y"}, {Name: "z"}}},
+		&stubUpstream{ns: "a", tools: []*mcp.Tool{
+			{Name: "x", InputSchema: map[string]any{"type": "object"}},
+			{Name: "y", InputSchema: map[string]any{"type": "object"}},
+			{Name: "z", InputSchema: map[string]any{"type": "object"}},
+		}},
 	}
 	approved := map[string]bool{"a__x": true, "a__y": true, "a__z": true}
 
@@ -579,7 +584,7 @@ func TestStatelessEndToEnd(t *testing.T) {
 func TestResolvePassthrough(t *testing.T) {
 	ups := []core.Upstream{
 		&stubPassthroughUpstream{stubUpstream{ns: "edge", tools: []*mcp.Tool{
-			{Name: "cbm__search_graph"}, // already qualified — passes through
+			{Name: "cbm__search_graph", InputSchema: map[string]any{"type": "object"}}, // already qualified — passes through
 			{Name: "gateway__discover"}, // inner control plane — dropped
 			{Name: "toolhost__search"},  // legacy inner control plane — dropped
 			{Name: "bare_name"},         // not qualified — skipped

@@ -1,11 +1,13 @@
 package core
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 
@@ -96,6 +98,41 @@ func SchemaHash(t *mcp.Tool) string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
+// unregistrable reports why the front door couldn't register t, or nil if
+// it can. go-sdk's Server.AddTool panics on a schema it refuses — a missing
+// or non-object input schema, an output schema that isn't JSON, malformed
+// x-mcp-header annotations — and the MCP client passes such tools through
+// tools/list, so one bad upstream tool would take the whole gateway down.
+// Rather than mirror the SDK's rules here, which would drift on the next
+// SDK upgrade, ask the SDK itself: register on a scratch server no session
+// ever joins, and turn its panic into a per-tool reason.
+func unregistrable(probe *mcp.Server, t *mcp.Tool) (err error) {
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
+		}
+		msg := fmt.Sprint(r)
+		// The SDK prefixes `AddTool "name": `; the skip record already
+		// names the tool.
+		if rest, ok := strings.CutPrefix(msg, "AddTool "); ok {
+			if _, after, found := strings.Cut(rest, ": "); found {
+				msg = after
+			}
+		}
+		err = fmt.Errorf("the gateway can't register it: %s — the backend must fix its tool definition", msg)
+	}()
+	probe.AddTool(t, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return nil, nil
+	})
+	return nil
+}
+
+func newProbe() *mcp.Server {
+	return mcp.NewServer(&mcp.Implementation{Name: "toolhost-probe"},
+		&mcp.ServerOptions{Logger: slog.New(slog.DiscardHandler)})
+}
+
 // Resolve answers "what can be seen and called" — the ONLY place that
 // question is answered. A tool is exposed iff it is discovered AND approved
 // AND enabled: discovered ≠ approved ≠ enabled. A nil enabled set means
@@ -113,6 +150,7 @@ func SchemaHash(t *mcp.Tool) string {
 func Resolve(upstreams []Upstream, approved, enabled map[string]bool, schemas map[string]string) (*Resolution, error) {
 	res := &Resolution{}
 	seen := map[string]string{}
+	var probe *mcp.Server // made on first use; most resolves expose few tools
 	for _, up := range upstreams {
 		for _, tool := range up.Tools() {
 			qualified, err := Qualify(up, tool.Name)
@@ -142,6 +180,15 @@ func Resolve(upstreams []Upstream, approved, enabled map[string]bool, schemas ma
 			}
 			namespaced := *tool
 			namespaced.Name = qualified
+			if probe == nil {
+				probe = newProbe()
+			}
+			if err := unregistrable(probe, &namespaced); err != nil {
+				res.Skipped = append(res.Skipped, SkippedTool{
+					Backend: up.Namespace(), Tool: tool.Name, Qualified: qualified, Reason: err.Error(),
+				})
+				continue
+			}
 			res.Tools = append(res.Tools, ResolvedTool{
 				Qualified: qualified,
 				Origin:    tool.Name,
