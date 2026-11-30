@@ -1052,7 +1052,7 @@ func provisionSkill(t attachTarget, w io.Writer) {
 		fmt.Fprintf(w, "note: cannot write %s: %v\n", path, err)
 		return
 	}
-	fmt.Fprintf(w, "wrote %s — %s learns the gateway__* control plane\n", path, t.display)
+	fmt.Fprintf(w, "wrote %s — %s learns the gateway__* tools\n", path, t.display)
 }
 
 // skillMarker identifies a SKILL.md written by attach — the ownership

@@ -102,7 +102,13 @@ func initFile(path, token string, w io.Writer) error {
 	if err := f.Save(path); err != nil {
 		return err
 	}
-	fmt.Fprintf(w, "wrote %s\n\nnext:\n  toolhost mcp add fs -- npx -y @modelcontextprotocol/server-filesystem /tmp\n  toolhost discover    # see every tool it exposes\n  toolhost approve fs__read_file\n  toolhost serve       # %s/mcp, Authorization: Bearer <token>\n", path, f.Listen)
+	fmt.Fprintf(w, "wrote %s\n\nnext:\n"+
+		"  toolhost mcp add fs -- npx -y @modelcontextprotocol/server-filesystem /tmp\n"+
+		"  toolhost discover                 # see every tool it exposes\n"+
+		"  toolhost approve fs__read_text_file\n"+
+		"  toolhost attach claude --stdio    # the client starts the gateway; no port, no token\n"+
+		"  toolhost serve                    # or one HTTP gateway for several clients: %s/mcp, Bearer <token>\n",
+		path, f.Listen)
 	return nil
 }
 
@@ -270,7 +276,7 @@ func EditApprovals(ctx context.Context, path string, names []string, approve, dr
 	for _, n := range changed {
 		fmt.Fprintf(w, "%s %s\n", verb, n)
 	}
-	fmt.Fprintln(w, "live within ~2s if toolhost serve is running")
+	fmt.Fprintln(w, "every running gateway picks this up within ~2s")
 	return nil
 }
 
@@ -451,7 +457,7 @@ func EditEnabled(path string, names []string, enable, only bool, w io.Writer) er
 	if len(changed) == 0 {
 		fmt.Fprintln(w, verb)
 	}
-	fmt.Fprintln(w, "live within ~2s if toolhost serve is running")
+	fmt.Fprintln(w, "every running gateway picks this up within ~2s")
 	return nil
 }
 

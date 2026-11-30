@@ -642,7 +642,7 @@ func MCPRemove(argv []string, w io.Writer) error {
 	for _, q := range pruned {
 		fmt.Fprintf(w, "  pruned %s\n", q)
 	}
-	fmt.Fprintln(w, "live within ~2s if toolhost serve is running")
+	fmt.Fprintln(w, "every running gateway picks this up within ~2s")
 	return nil
 }
 
