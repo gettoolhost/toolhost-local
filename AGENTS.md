@@ -1,7 +1,7 @@
 # AGENTS.md
 
 ToolHost Local kernel — one MCP front door, approved tools only. Pure Go module
-(`github.com/gettoolhost/toolhost-local`, go 1.26.2), no database, no JS,
+(`github.com/gettoolhost/toolhost-local`, go 1.26.11), no database, no JS,
 no monorepo.
 
 ## Build, test, run
