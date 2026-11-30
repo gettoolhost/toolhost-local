@@ -846,13 +846,14 @@ func Serve(ctx context.Context, path string, w io.Writer, stdio bool) error {
 	}
 
 	live := &liveSet{
-		path:  path,
-		sink:  sink,
-		w:     w,
-		ups:   map[string]core.Upstream{},
-		cfgs:  map[string]*config.Backend{},
-		opts:  newOptions(tokens, callTimeout(f)),
-		token: f.Token, listen: f.Listen, auditLog: auditLog,
+		path:           path,
+		sink:           sink,
+		w:              w,
+		ups:            map[string]core.Upstream{},
+		cfgs:           map[string]*config.Backend{},
+		opts:           newOptions(tokens, callTimeout(f)),
+		configSnapshot: f,
+		token:          f.Token, listen: f.Listen, auditLog: auditLog,
 		mode:        f.Mode,
 		stdio:       stdio,
 		ctx:         ctx,
@@ -988,6 +989,12 @@ type liveSet struct {
 	cfgs map[string]*config.Backend
 	opts *upstream.Options
 
+	// configSnapshot is the last configuration the gateway loaded. The
+	// catalog must agree with the served surface while a broken hand edit is
+	// sitting on disk; the request queue stays disk-backed because the CLI
+	// writes it without driving a reload.
+	configSnapshot *config.File
+
 	// Restart-required fields from the boot config — hot-changing the
 	// listen address, the bearer token, the audit path, or the serving
 	// mode is refused.
@@ -1111,6 +1118,7 @@ func (l *liveSet) reload() {
 
 	l.mu.Lock()
 	l.clearFault(&l.degraded.ConfigError)
+	l.configSnapshot = f
 	reloadAudit := auditLogPath(f, l.path)
 	if f.Token != l.token || f.Listen != l.listen || reloadAudit != l.auditLog || f.Mode != l.mode {
 		fmt.Fprintln(l.w, "reload: listen/token/audit_log/mode changes take effect on restart — keeping current values")
@@ -1265,9 +1273,17 @@ func (l *liveSet) publish(f *config.File) int {
 func (l *liveSet) republish() {
 	f, err := config.Load(l.path)
 	if err != nil {
-		slog.Default().Warn("republish: invalid config — keeping current surface", "err", err)
-		return
+		if l.configSnapshot == nil {
+			slog.Default().Warn("republish: invalid config — keeping current surface", "err", err)
+			return
+		}
+		// The pool still changes while a hand edit is broken: a backend
+		// dies, reconnects, or changes its tools. Resolve those against the
+		// last config that loaded — the one already serving — so a dead
+		// backend's tools still leave and a drifted schema is still held.
+		f = l.configSnapshot
 	}
+	l.configSnapshot = f
 	l.publish(f)
 }
 
@@ -1519,19 +1535,28 @@ func (l *liveSet) meta() *frontdoor.Meta {
 	}
 }
 
-// catalog is every discovered tool with its governance state. Callers hold
-// l.mu.
+// catalog is every discovered tool with its governance state, resolved
+// against the same configuration generation that the running gateway last
+// loaded — never whatever half-edited bytes are on disk right now. Callers
+// hold l.mu.
 func (l *liveSet) catalog() []core.ToolInfo {
-	f, err := config.Load(l.path)
-	if err != nil {
-		return nil
+	f := l.configSnapshot
+	if f == nil {
+		// Serve seeds the snapshot at boot; this branch only bootstraps the
+		// hand-built liveSets in unit tests, and only once.
+		loaded, err := config.Load(l.path)
+		if err != nil {
+			return []core.ToolInfo{}
+		}
+		f = loaded
+		l.configSnapshot = f
 	}
 	approved := f.ApprovedSet()
 	enSet, hasEn := f.EnabledSet()
 	reqs, _ := config.LoadRequests(l.path)
 	requested := config.RequestSet(reqs)
 	denied := config.DeniedSet(reqs)
-	var out []core.ToolInfo
+	out := make([]core.ToolInfo, 0)
 	for _, ns := range sortedKeys(l.ups) {
 		for _, t := range l.ups[ns].Tools() {
 			q, err := core.Qualify(l.ups[ns], t.Name)
@@ -1562,7 +1587,7 @@ func (l *liveSet) metaDiscover(_ context.Context, query, scope string) ([]core.T
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	query = strings.ToLower(query)
-	var out []core.ToolInfo
+	out := make([]core.ToolInfo, 0)
 	for _, info := range l.catalog() {
 		switch scope {
 		case "", "all":
