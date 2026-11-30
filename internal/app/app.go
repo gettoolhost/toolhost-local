@@ -579,7 +579,12 @@ func Status(ctx context.Context, path string, asJSON bool, w io.Writer) error {
 		if asJSON {
 			return jsonOut(w, map[string]any{"up": false, "config": path, "gateways": degraded})
 		}
-		fmt.Fprintf(w, "gateway: DOWN — %s/mcp not reachable\n\n", f.Listen)
+		// A stdio gateway has no listener, so an unreachable address is
+		// not evidence that nothing runs — only that this command can't
+		// see what runs inside a client.
+		fmt.Fprintf(w, "gateway: no HTTP gateway is answering at http://%s/mcp\n", f.Listen)
+		fmt.Fprintln(w, "         a stdio gateway runs inside the client that spawns it — status can't see one")
+		fmt.Fprintln(w)
 		return printConfigStatus(f, path, asJSON, degraded, w)
 	}
 	defer resp.Body.Close()

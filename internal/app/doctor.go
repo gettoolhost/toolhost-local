@@ -58,9 +58,20 @@ func Doctor(ctx context.Context, cfgPath string, w io.Writer) error {
 	fmt.Fprintf(w, "✓ config %s parses\n", cfgPath)
 	failed += degraded
 
-	token, err := f.ResolvedToken()
-	ok(err == nil && token != "", "gateway token resolves",
-		fmt.Sprintf("gateway token: %v — set \"token\" or its env: ref", err))
+	// The bearer only gates the HTTP front door; a stdio gateway's pipe
+	// is its boundary and needs none. So an absent token is information,
+	// not a failed check — but an env: reference that resolves to nothing
+	// is still broken, and must never print as a raw nil.
+	token, tokenErr := f.ResolvedToken()
+	switch {
+	case tokenErr != nil:
+		fmt.Fprintf(w, "✗ gateway token: %v — set \"token\" or its env: ref\n", tokenErr)
+		failed++
+	case token == "":
+		fmt.Fprintln(w, "- no gateway token — only the HTTP front door needs one (toolhost init writes one); stdio clients don't")
+	default:
+		fmt.Fprintln(w, "✓ gateway token resolves")
+	}
 
 	// The port is either serving (already up), free, or bogus.
 	if _, _, err := net.SplitHostPort(f.Listen); err != nil {
