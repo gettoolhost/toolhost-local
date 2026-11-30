@@ -1790,20 +1790,45 @@ func ConnectBackends(ctx context.Context, f *config.File, tokens *oauth.Store, s
 	var ups []core.Upstream
 	errs := map[string]error{}
 	opts := newOptions(tokens, callTimeout(f))
-	for _, name := range sortedKeys(f.Backends) {
+	names := sortedKeys(f.Backends)
+
+	// Boot pays for the slowest backend, not the sum of them: each connect
+	// has its own 30s bound and runs beside its siblings, exactly like the
+	// reconnect sweep. Results commit in sorted-name order below, so the
+	// returned slice, audit order, and log order stay deterministic.
+	type result struct {
+		up  core.Upstream
+		err error
+	}
+	results := make([]result, len(names))
+	var wg sync.WaitGroup
+	for i, name := range names {
 		if f.Backends[name].Disabled {
 			continue
 		}
-		connectCtx, cancel := context.WithTimeout(ctx, connectTimeout)
-		up, err := upstream.Connect(connectCtx, name, f.Backends[name], opts)
-		cancel()
-		if err != nil {
-			errs[name] = err
-			sink.Record(core.Event{TS: time.Now(), Kind: core.EventBackendError, Backend: name, Err: err.Error()})
-			log.Warn("backend unavailable", "backend", name, "err", err)
+		wg.Add(1)
+		go func(i int, name string, cfg *config.Backend) {
+			defer wg.Done()
+			connectCtx, cancel := context.WithTimeout(ctx, connectTimeout)
+			up, err := upstream.Connect(connectCtx, name, cfg, opts)
+			cancel()
+			results[i] = result{up: up, err: err}
+		}(i, name, f.Backends[name])
+	}
+	wg.Wait()
+
+	for i, name := range names {
+		if f.Backends[name].Disabled {
 			continue
 		}
-		ups = append(ups, up)
+		r := results[i]
+		if r.err != nil {
+			errs[name] = r.err
+			sink.Record(core.Event{TS: time.Now(), Kind: core.EventBackendError, Backend: name, Err: r.err.Error()})
+			log.Warn("backend unavailable", "backend", name, "err", r.err)
+			continue
+		}
+		ups = append(ups, r.up)
 	}
 	return ups, errs
 }
