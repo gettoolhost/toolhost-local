@@ -16,6 +16,11 @@ The invariant: **`discovered ≠ approved ≠ enabled`**.
   backend-down / backend-parked). A direct `tools/call` for a name that
   isn't on the surface is refused by the protocol layer and audited
   `tool_forbidden` too.
+- A call that reaches the backend and fails — directly or through
+  `gateway__call` — returns a tool result with `isError`, not a protocol
+  error: `"x__y" timed out after 300ms — the backend may still be working`,
+  `"x__y" was cancelled`, or `"x__y" failed — backend "x": <error>`. The
+  audit record keeps the raw error.
 - `core.Resolve` is the only place visibility is decided.
 
 ## Schema pinning
@@ -87,7 +92,7 @@ one. A request refused for its `Origin` or `Host` is not recorded.
 | `auth_failed` | bad/missing bearer on `/mcp` or `/status`, with `remote` |
 | `tool_forbidden` | call to a non-enabled name |
 | `govern` | agent-initiated enable/disable/request |
-| `backend_error` | unreachable backend, skipped unsafe names, lost sessions |
+| `backend_error` | unreachable backend, skipped unsafe names, lost sessions; a stdio backend's stderr tail is in `err` |
 | `backend_up` | backend (re)connected — boot and reconnects |
 | `schema_drift` | an approved tool's live schema no longer matches its pin |
 | `reload` | config hot-swap; `err` set when a bad save was rejected |

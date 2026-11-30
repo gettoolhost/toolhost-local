@@ -155,6 +155,9 @@ toolhost doctor                # check the install; no running gateway needed
   a URL's host and port accept a connection), each OAuth server has a
   stored grant, and whether the service is installed. Any ✗ exits 1, so
   scripts can gate on it.
+- With no token at all, `doctor` prints `- no gateway token — only the HTTP
+  front door needs one (toolhost init writes one); stdio clients don't`
+  and does not fail. An `env:` ref that resolves to nothing still fails.
 - While a running gateway can't load the config, `status` and `doctor`
   say `config invalid since <time>: <error>; still running the previous
   config`, and `doctor` exits 1 until the config loads again. This holds
@@ -182,6 +185,13 @@ toolhost status --json  # the machine form — what a harness polls
 toolhost audit          # last 20 events, newest last
         -n 100 · -kind govern
 ```
+
+With an HTTP gateway up, `status` shows `tools: N served / N approved`:
+served is what the front door registers now, so it reads 0 during a name
+clash and keeps the previous surface while a broken config edit is on
+disk. `status --json` keeps every field and adds `served`. With no HTTP
+gateway answering, `status` says so and adds that a stdio gateway runs
+inside the client that spawned it, where `status` can't see it.
 
 The log is JSONL in the env's state dir — tool calls, refusals,
 governance actions, reloads. Never arguments, never secrets.

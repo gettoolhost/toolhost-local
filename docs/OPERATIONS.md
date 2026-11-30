@@ -35,9 +35,18 @@ toolhost install && toolhost uninstall   # user service
 - macOS: `~/Library/LaunchAgents/ai.toolhost.gateway.plist` — RunAtLoad +
   KeepAlive; stdout/stderr → `toolhost_serve.log` beside the config.
 - Linux: `~/.config/systemd/user/toolhost.service` — `Restart=always`.
-- The unit runs the resolved absolute paths of the binary and config you
-  invoked `install` with — build first, don't install a `go run` temp.
+- The unit points at the `toolhost` found on `PATH` when that is the same
+  binary (Homebrew's `bin/toolhost` symlink, say), so a `brew upgrade`
+  keeps it working; otherwise it records the resolved absolute path. A
+  relative `PATH` entry is ignored. The config path is the one you invoked
+  `install` with. Build first, don't install a `go run` temp.
 - Re-install is safe: bootout + bootstrap picks up the new unit.
+
+Each `serve --stdio` client runs its own gateway and its own copy of every
+backend: three clients with four `npx` servers run twelve backends.
+They share one config, request queue and audit log, so an enable in one
+client reaches the others within about two seconds. `toolhost serve` and
+`toolhost install` run each backend once for all clients.
 
 ## Observe it
 
@@ -49,9 +58,15 @@ tail -f toolhost_audit.jsonl
 ```
 
 Status shows: mode, listen, per-backend up/down + transport + tool count,
-enabled/approved totals, pending agent requests, schema-drifted tools
-awaiting re-approval, and (in the fallback) which oauth backends hold
-stored grants.
+pending agent requests, schema-drifted tools awaiting re-approval, and (in
+the fallback) which oauth backends hold stored grants.
+
+The tool line, when an HTTP gateway answers, is
+`tools: N served / N approved`. Served is what the front door actually
+registers, so it reads 0 while a name clash fails the resolve, and keeps
+the previous surface while a broken config edit is on disk. With no HTTP
+gateway answering, `status` says so and adds that a stdio gateway runs
+inside the client that spawned it, where `status` can't see it.
 
 ## Backend reconnect
 
@@ -116,8 +131,11 @@ may hold is a deliberately `init --shared`-created `toolhost.json`.
 | symptom | check |
 |---|---|
 | `env var X is unset or empty` | export it before `serve`/`status` — load fails closed |
-| `backend X unreachable` | stderr line at boot/reload + `backend_error` audit; `toolhost status` shows it `down` |
+| `backend X unreachable` | stderr line at boot/reload + `backend_error` audit; `toolhost status` shows it `down`. A stdio backend's error ends with the last 3 lines of its stderr (up to 2 KiB), e.g. `— stderr: fatal: GITHUB_TOKEN is not set` |
+| `status` says no HTTP gateway is answering | a stdio gateway runs inside the client that spawned it — `status` can't see one; check the client's log, or run an HTTP gateway with `toolhost serve` or `toolhost install` |
 | `skipped be__tool: ...` | name can't be safely namespaced — audited `backend_error` |
+| `skipped be__tool: the gateway can't register it: ...` | the backend's tool definition is invalid — a missing input schema, an input schema that isn't a JSON object, an output schema that isn't JSON, or malformed `x-mcp-header` annotations. The server's other tools still serve; audited `backend_error`. Fix the definition or remove the tool |
+| a backend that downloads through a proxy fails | proxy and CA variables aren't in the stdio baseline — name them in that backend's `env_allowlist`: `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE` |
 | oauth backend fails | `toolhost status` shows `grant MISSING` → `toolhost mcp auth <name>` |
 | `client is closing` after a denied call | go-sdk < v1.8.0 bug — upgrade; denied calls must not kill sessions |
 | call hangs | impossible past `call_timeout` — check the audit for the `err` |
@@ -132,23 +150,22 @@ additive; `mode`/`call_timeout` default when absent. Releases are
 
 ## Release trust chain
 
-Tag `v0.0.x` and push — `.github/workflows/release.yml` does the rest:
-GoReleaser builds the archives plus a `ghcr.io/gettoolhost/toolhost` OCI
-image, pushes a Homebrew cask to `gettoolhost/homebrew-tap`, publishes
-`server.json` to the MCP registry, and creates a **draft** GitHub
-release. CI then signs `checksums.txt` with cosign keyless
-(`checksums.txt.sigstore.json`), attests build provenance for every
-release artifact, re-downloads the artifacts, verifies the checksums
-signature (`cosign verify-blob`, pinned to the release workflow's
-certificate identity), re-verifies every checksum against it, runs
-`gh attestation verify` on each archive, and only then un-drafts.
+Tag `v0.0.x` and push — `.github/workflows/release.yml` does the rest. It
+runs `go test` first, then GoReleaser builds the archives and
+`checksums.txt` as a **draft** GitHub release. The Homebrew cask is written
+to `dist/` and kept as a run artifact, not uploaded. CI signs
+`checksums.txt` with cosign keyless (`checksums.txt.sigstore.json`) and
+attests build provenance for every artifact. It then re-downloads the
+assets and verifies them: `cosign verify-blob`, pinned to the release
+workflow's certificate identity; every checksum against the signed file;
+and `gh attestation verify` on each archive. Only then is the release
+un-drafted. Only then, too, is the cask pushed to
+`gettoolhost/homebrew-tap` — and only if the `TAP_GITHUB_TOKEN` secret is
+set. Without it the step warns and the cask waits in the `homebrew-cask`
+artifact. Nothing else is published: no container image, no MCP-registry
+entry.
 
-Note what the draft gates: the ghcr image, Homebrew cask, and MCP
-registry entry publish inside the GoReleaser step, before the checksum
-re-verification runs. Only the GitHub release page is held back — a
-failed verify leaves a draft release plus already-published external
-artifacts to clean up. The signature and attestation are for consumers
-to verify:
+The signature and attestation are for consumers to verify:
 
 ```bash
 gh attestation verify toolhost_darwin_arm64.tar.gz -R gettoolhost/toolhost-local
@@ -160,7 +177,6 @@ cosign verify-blob --bundle checksums.txt.sigstore.json \
 
 OpenSSF Scorecard runs on every push to main and weekly.
 
-The tap push needs a credential that can write both repos: set a
-`TAP_GITHUB_TOKEN` Actions secret (PAT or GitHub App token with repo
-scope on `toolhost-local` and `homebrew-tap`). Without it the workflow
-falls back to `GITHUB_TOKEN` and the cask push fails.
+`TAP_GITHUB_TOKEN` needs `contents: write` on `homebrew-tap`; the Actions
+`GITHUB_TOKEN` can't write to another repo. Without the secret, push the
+kept artifact by hand.

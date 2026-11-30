@@ -10,6 +10,7 @@ no monorepo.
 go build ./...                    # build
 go vet ./... && gofmt -l .        # static checks — any output is a failure
 go test ./... -count=1            # tests; internal/app has the e2e wire test
+go test -race ./... -count=1      # CI runs this on Linux; CI also runs govulncheck
 go build -o toolhost ./cmd/toolhost && ./toolhost init
 ```
 

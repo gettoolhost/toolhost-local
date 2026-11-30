@@ -63,7 +63,7 @@ go build -o toolhost ./cmd/toolhost
 
 Windows builds are on the [releases page](https://github.com/gettoolhost/toolhost-local/releases).
 
-Add a server, approve two of its tools, and serve. The example server runs through `npx`, so it needs Node.js:
+Add a server, approve two of its tools, and attach your client. This path needs no second terminal, no port and no key: the client spawns the gateway itself. The example server runs through `npx`, so it needs Node.js:
 
 ```console
 $ toolhost init
@@ -77,17 +77,33 @@ $ toolhost discover    # lists all 16 tools; none is callable yet
 $ toolhost approve fs__read_text_file fs__list_directory
 approved fs__list_directory
 approved fs__read_text_file
-live within ~2s if toolhost serve is running
+every running gateway picks this up within ~2s
 
-$ toolhost serve
-toolhost 0.0.4 serving 2 tools on http://127.0.0.1:8080/mcp (audit: toolhost_audit.jsonl, watching config)
+$ toolhost attach claude --stdio
+created local-gateway server entry in ~/.claude.json
+wrote ~/.claude/skills/toolhost-gateway/SKILL.md — Claude Code learns the gateway__* tools
+
+$ toolhost doctor
+✓ config ~/.toolhost/toolhost.json parses
+✓ gateway token resolves
+- 127.0.0.1:8080 free — run toolhost serve or toolhost install
+✓ audit log dir ~/.toolhost writable
+✓ backend fs         stdio "npx" on PATH
+- service not installed (toolhost install to persist)
+all checks passed
 ```
 
-Then point your agent at it, from a second terminal:
+`init` writes a token, but only the HTTP front door uses one; stdio clients don't. An approval or enable reaches every client that shares the config within about two seconds.
 
-```bash
-toolhost attach claude      # adds the local-gateway entry, with the local key, to Claude Code's config
-toolhost doctor             # checks config, key, port, audit log and every server
+### One gateway for several clients
+
+Each `--stdio` client spawns its own gateway, with its own copy of every backend: three clients and four `npx` servers run twelve backends. One HTTP gateway runs each backend once for all clients:
+
+```console
+$ toolhost serve        # terminal 1 — or: toolhost install
+toolhost serving 2 tools on http://127.0.0.1:8080/mcp (audit: toolhost_audit.jsonl, watching config)
+
+$ toolhost attach claude     # terminal 2 — adds the local-gateway entry, with the local key
 ```
 
 `mcp add` takes the same `name -- command args` form as the `mcp add` command in most client CLIs. Already set servers up in a client? `toolhost mcp import claude` copies them across.
@@ -120,11 +136,11 @@ deny:   toolhost requests --deny <name> --reason …
 
 ## How it works
 
-**Exact.** One function, `core.Resolve`, builds the tool list from three sets: what your servers report, what you approved, and what is enabled. Only tools in all three are registered on the endpoint. Each registered tool's handler is wired straight to its server, so there is no lookup for a hidden tool to slip through. Two servers claiming the same tool name is an error, not a guess. A server that is down contributes no tools until it reconnects.
+**Exact.** One function, `core.Resolve`, builds the tool list from three sets: what your servers report, what you approved, and what is enabled. Only tools in all three are registered on the endpoint. Each registered tool's handler is wired straight to its server, so there is no lookup for a hidden tool to slip through. Two servers claiming the same tool name is an error, not a guess. A tool whose definition the MCP SDK can't register — a missing input schema, say — is skipped with a reason, and the server's other tools still serve. A server that is down contributes no tools until it reconnects, and a server that says its tool list changed is read again and republished, so a new tool you approve goes live without a restart.
 
-**Held.** `toolhost approve` records a SHA-256 of each tool's input and output schema. If a server later changes that schema, the tool leaves the list and `gateway__call` says why. It stays off until you approve the new schema. The pin covers the schemas only: a changed description or annotation doesn't hold the tool.
+**Held.** `toolhost approve` records a SHA-256 of each tool's input and output schema. If a server later changes that schema, the tool leaves the list as soon as the gateway sees the change — when the server announces a new tool list, or at its next reconnect — and `gateway__call` says why. It stays off until you approve the new schema. The pin covers the schemas only: a changed description or annotation doesn't hold the tool; it reaches the agent's list on the next refresh.
 
-**Honest.** Calls that run, refused calls (direct or through `gateway__call`), failed key checks, the agent's enables, disables and requests, and reloads are appended to a JSONL audit log. Records carry the tool, timing and error, never arguments or results. The log is best-effort: if a write fails, that record is lost and the call goes ahead. Past `audit_max_mb` (10 MiB by default) the file moves to `.1`, replacing the previous one.
+**Honest.** Calls that run, refused calls (direct or through `gateway__call`), failed key checks, the agent's enables, disables and requests, and reloads are appended to a JSONL audit log. Records carry the tool, timing and error, never arguments or results. A call that reaches the backend and fails comes back to the agent as a tool result marked as an error, in plain words, while the audit keeps the raw error. The log is best-effort: if a write fails, that record is lost and the call goes ahead. Past `audit_max_mb` (10 MiB by default) the file moves to `.1`, replacing the previous one.
 
 ```console
 $ toolhost audit -n 3
@@ -152,7 +168,7 @@ With no `enabled` list in the config, every approved tool is enabled. `"enabled"
 | `gateway__discover` | Searches the whole catalogue and shows each tool's state: enabled, approved, discovered or denied. |
 | `gateway__enable` | Puts approved tools on the list. Subscribed clients get `tools/list_changed`. |
 | `gateway__disable` | Takes tools off the list. They stay approved. |
-| `gateway__call` | Calls an enabled tool by name, for clients that don't refresh their tool list. A refusal says why. |
+| `gateway__call` | Calls an enabled tool by name, for clients that don't refresh their tool list. A refusal says why, and a failed call comes back marked as an error. |
 | `gateway__request` | Asks you for an unapproved tool, or proposes a whole server: an address or a command, never credentials. |
 
 Health and history are not tools: `toolhost status` (or `GET /status` with the key) and `toolhost audit`.
@@ -167,7 +183,8 @@ claude  claude-desktop  cline  codex  cursor  devin  gemini  opencode  roo  vsco
 
 - `toolhost attach` with no client lists which clients are installed and which are already attached.
 - `--project` writes the client's project file in this folder, as a tokenless stdio spawn.
-- `--stdio` has the client spawn `toolhost serve --stdio` instead of calling HTTP.
+- `--stdio` has the client spawn its own `toolhost serve --stdio` instead of calling HTTP — no token or port involved.
+- Each `--stdio` client runs its own gateway and its own copy of every backend. All of them read one config, so an approval or enable reaches every client within about two seconds.
 - `--dry-run` shows the merge; `--print` prints the entry for any other client.
 
 Any client that speaks Streamable HTTP can use `http://127.0.0.1:8080/mcp` with `Authorization: Bearer <token>`.
@@ -234,6 +251,7 @@ Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md). Ev
 
 ```bash
 go vet ./... && gofmt -l . && go test ./... -count=1
+go test -race ./... -count=1    # CI also runs govulncheck
 ```
 
 ## Licence

@@ -45,6 +45,10 @@ host environment — least privilege applies to processes, not just tools.
 
 - Baseline: `PATH`, `HOME`, `LANG`, `TMPDIR`, runtime/platform vars —
   enough for `npx`/`uvx`/`python` to work.
+- Not in the baseline: `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`,
+  `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`. A backend that downloads through
+  a proxy or a private CA (`npx`, `uvx`) needs them named in
+  `env_allowlist` — or in `env`, for a fixed value.
 - `env`: literal values or `"env:NAME"` refs — always reach the backend,
   win on collision.
 - `env_allowlist`: host vars forwarded by name — the way to pass an

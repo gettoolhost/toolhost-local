@@ -7,6 +7,7 @@ go build ./...
 go vet ./...                 # any output is a failure
 gofmt -l .                   # any output is a failure
 go test ./... -count=1
+go test -race ./... -count=1 # CI's Linux job; CI also runs govulncheck
 ```
 
 ## The rules that don't bend

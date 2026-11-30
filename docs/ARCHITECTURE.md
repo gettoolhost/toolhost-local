@@ -46,6 +46,7 @@ flowchart LR
 
 - `gateway__discover` reads the catalog; `enable` and `disable` write config; `request` files petitions (tools or proposed servers); `call` dispatches through the live set. Live status is `GET /status`, an admin endpoint, not a tool.
 - An absent `enabled` list exposes every approved tool. An explicit empty list exposes none. `Reload` updates the resolved surface; modern subscribers and legacy stateful sessions receive `tools/list_changed`.
+- A tool whose definition changed under the same upstream is replaced on the next resolve, not left stale; an upstream's `notifications/tools/list_changed` makes the gateway re-read that server's inventory and republish.
 
 ## Governed call
 
@@ -58,7 +59,7 @@ flowchart LR
 
 - Every HTTP route first refuses, with 403, an `Origin` that isn't a loopback origin and, on a loopback connection, a `Host` that isn't loopback (DNS rebinding). Clients that aren't browsers send no `Origin`.
 - The front door registers only `core.Resolve` output. Each handler closes over its upstream and original tool name; an invisible tool has no handler.
-- `upstream.Call` detaches request context values while preserving deadline and cancellation, then applies `call_timeout` (default `60s`, per-backend override).
+- `upstream.Call` detaches request context values while preserving deadline and cancellation, then applies `call_timeout` (default `60s`, per-backend override). A call that fails comes back to the agent as a tool result with `isError` — a timeout, a cancellation, or the backend's own error, in plain words — and the audit record keeps the raw error.
 
 ## Packages
 
@@ -77,7 +78,7 @@ flowchart LR
 ## Decisions that are load-bearing
 
 - **MCP types in the core:** `*mcp.Tool`, `json.RawMessage`, and `*mcp.CallToolResult` are the gateway's domain vocabulary; translation would duplicate the protocol model.
-- **One resolver:** `core.Resolve` intersects discovery, approval, and enablement; registering only its output makes invisible tools uncallable. A fourth input — `approved_schemas` pins — drops approved tools whose live schema drifted from the contract reviewed.
+- **One resolver:** `core.Resolve` intersects discovery, approval, and enablement; registering only its output makes invisible tools uncallable. A fourth input — `approved_schemas` pins — drops approved tools whose live schema drifted from the contract reviewed. A tool the MCP SDK can't register (no input schema, an input schema that isn't a JSON object, an output schema that isn't JSON, malformed `x-mcp-header` annotations) is skipped with a reason; that server's other tools still serve.
 - **`__` namespacing:** `backend__tool` fits MCP client tool-name constraints; `::`, `.`, and `/` do not.
 - **File-backed policy:** `approved` and `enabled` live in `toolhost.json` (the human's decisions); `requested` lives in `toolhost_requests.json` in the env's state dir (runtime data — a committed config stays clean). Atomic saves and a ~1.5s watcher let `Reload` swap the live surface without a database. Writers lock each file (locks live in `~/.toolhost/locks/`, keyed by the file's real path, so a symlinked spelling shares the lock), and a save from a stale read is refused rather than undoing a newer change.
 - **Stateless default:** independent Streamable HTTP requests need no `Mcp-Session-Id`; 2026-07-28 clients can subscribe to list changes, while stateful mode serves older clients that need held sessions.
