@@ -22,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/oauth2"
@@ -78,6 +79,7 @@ type Backend struct {
 	passthrough bool
 	callTimeout time.Duration
 	opts        *Options
+	stderr      *stderrRing
 }
 
 // toolInventory is the backend's mutable view of the upstream's tools.
@@ -201,6 +203,10 @@ func Connect(ctx context.Context, name string, cfg *config.Backend, opts *Option
 	if err != nil {
 		return nil, fmt.Errorf("backend %q: %w", name, err)
 	}
+	var stderr *stderrRing
+	if st, ok := transport.(*stdioTransport); ok {
+		stderr = st.stderr
+	}
 
 	inventory := newToolInventory()
 	client := mcp.NewClient(&mcp.Implementation{
@@ -218,13 +224,13 @@ func Connect(ctx context.Context, name string, cfg *config.Backend, opts *Option
 
 	session, err := client.Connect(ctx, transport, nil)
 	if err != nil {
-		return nil, fmt.Errorf("backend %q: connect: %w", name, err)
+		return nil, fmt.Errorf("backend %q: connect: %w", name, withStderr(err, stderr))
 	}
 
 	inventory.session.Store(session)
 	if err := inventory.fetch(ctx, session); err != nil {
 		_ = session.Close()
-		return nil, fmt.Errorf("backend %q: list tools: %w", name, err)
+		return nil, fmt.Errorf("backend %q: list tools: %w", name, withStderr(err, stderr))
 	}
 
 	// Per-backend override is parsed once; the shared default is read from
@@ -235,7 +241,7 @@ func Connect(ctx context.Context, name string, cfg *config.Backend, opts *Option
 		timeout, _ = time.ParseDuration(cfg.CallTimeout)
 	}
 	return &Backend{namespace: name, session: session, inventory: inventory,
-		passthrough: cfg.Passthrough, callTimeout: timeout, opts: opts}, nil
+		passthrough: cfg.Passthrough, callTimeout: timeout, opts: opts, stderr: stderr}, nil
 }
 
 func (b *Backend) Namespace() string { return b.namespace }
@@ -296,10 +302,112 @@ func (b *Backend) Close() error {
 // gateway's reconnect loop consumes. A backend that dies mid-session is
 // detected here, not only at the next config reload.
 func (b *Backend) Wait() error {
-	return b.session.Wait()
+	return withStderr(b.session.Wait(), b.stderr)
 }
 
 var _ core.Upstream = (*Backend)(nil)
+
+// stderrTailBytes is the bounded memory a stdio backend's diagnostics may
+// use: enough for the fatal line that matters, never enough to be a memory
+// sink. stderrTailLines keeps the error text readable after multi-line noise.
+const (
+	stderrTailBytes = 2048
+	stderrTailLines = 3
+)
+
+// stderrRing is the last stderrTailBytes of a child process's stderr. The
+// subprocess-copying goroutine writes while Connect or Wait reads, so every
+// byte moves through mu.
+type stderrRing struct {
+	mu   sync.Mutex
+	buf  [stderrTailBytes]byte
+	next int // next write position; the oldest byte once full
+	len  int
+}
+
+func (r *stderrRing) Write(p []byte) (int, error) {
+	written := len(p)
+	r.mu.Lock()
+	for len(p) > 0 {
+		n := copy(r.buf[r.next:], p)
+		r.next = (r.next + n) % len(r.buf)
+		if r.len < len(r.buf) {
+			r.len += n
+			if r.len > len(r.buf) {
+				r.len = len(r.buf)
+			}
+		}
+		p = p[n:]
+	}
+	r.mu.Unlock()
+	return written, nil
+}
+
+func (r *stderrRing) bytes() []byte {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.len == 0 {
+		return nil
+	}
+	out := make([]byte, 0, r.len)
+	if r.len < len(r.buf) {
+		return append(out, r.buf[:r.len]...)
+	}
+	out = append(out, r.buf[r.next:]...)
+	out = append(out, r.buf[:r.next]...)
+	return out
+}
+
+// tail is the diagnostics fit for an error string: control characters are
+// stripped, whitespace collapsed, and only the last few non-empty lines kept.
+func (r *stderrRing) tail() string {
+	return sanitiseStderr(string(r.bytes()))
+}
+
+func sanitiseStderr(raw string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if r == '\n' {
+			return r
+		}
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, raw)
+	var lines []string
+	for _, line := range strings.Split(cleaned, "\n") {
+		line = strings.Join(strings.Fields(line), " ")
+		if line != "" {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) > stderrTailLines {
+		lines = lines[len(lines)-stderrTailLines:]
+	}
+	return strings.Join(lines, " | ")
+}
+
+// withStderr appends the captured tail without losing the underlying error
+// chain — a backend's own fatal line is the remedy the user can act on.
+func withStderr(err error, stderr *stderrRing) error {
+	if err == nil || stderr == nil {
+		return err
+	}
+	if tail := stderr.tail(); tail != "" {
+		return fmt.Errorf("%w — stderr: %s", err, tail)
+	}
+	return err
+}
+
+// stdioTransport carries the capture beside the SDK transport. The wrapper
+// is peeled off at Connect; nothing downstream needs to know stderr exists.
+type stdioTransport struct {
+	mcp.Transport
+	stderr *stderrRing
+}
 
 func transportFor(ctx context.Context, name string, cfg *config.Backend, opts *Options) (mcp.Transport, error) {
 	switch cfg.Transport {
@@ -312,7 +420,15 @@ func transportFor(ctx context.Context, name string, cfg *config.Backend, opts *O
 		if cfg.Cwd != "" {
 			cmd.Dir = cfg.Cwd
 		}
-		return &mcp.CommandTransport{Command: cmd}, nil
+		stderr := &stderrRing{}
+		cmd.Stderr = stderr
+		// A non-file Stderr makes exec copy through a pipe, and Wait then
+		// waits for that pipe to close too — which a grandchild (npx's
+		// node, say) can hold open after the backend itself has exited.
+		// Bound it, so closing a session never stalls on someone else's
+		// descriptor.
+		cmd.WaitDelay = time.Second
+		return &stdioTransport{Transport: &mcp.CommandTransport{Command: cmd}, stderr: stderr}, nil
 
 	case "http", "streamable_http":
 		if err := validateHTTPURL(cfg.URL); err != nil {
