@@ -343,6 +343,15 @@ func (s *Server) Reload(res *core.Resolution) {
 	}
 }
 
+// Served reports how many governed tools the front door registers right
+// now — the gateway__ verbs excluded. It is the count status shows, since
+// the catalogue can list tools that a failed resolve keeps off the surface.
+func (s *Server) Served() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.live)
+}
+
 // toolDefinitionChanged compares the whole wire definition. A live upstream
 // can keep both its session and a tool's name while changing the contract or
 // the description clients were shown; treating only upstream identity as

@@ -595,6 +595,7 @@ func Status(ctx context.Context, path string, asJSON bool, w io.Writer) error {
 		Listen    string `json:"listen"`
 		Approved  int    `json:"approved"`
 		Enabled   int    `json:"enabled"`
+		Served    int    `json:"served"`
 		Requested []struct {
 			Kind   string `json:"kind"`
 			Name   string `json:"name"`
@@ -624,7 +625,10 @@ func Status(ctx context.Context, path string, asJSON bool, w io.Writer) error {
 	// Other gateways on this config, such as stdio ones, report through
 	// their records; this one already answered.
 	printDegraded(w, degraded, report.Listen)
-	fmt.Fprintf(w, "tools:   %d enabled / %d approved\n", report.Enabled, report.Approved)
+	// Served is what the front door actually registered; the catalogue
+	// counts can exceed it, including once per server when two backends
+	// claim one qualified name and the gateway fails closed serving none.
+	fmt.Fprintf(w, "tools:   %d served / %d approved\n", report.Served, report.Approved)
 	for _, name := range sortedKeys(report.Backends) {
 		b := report.Backends[name]
 		state := "down"
@@ -1717,12 +1721,21 @@ func (l *liveSet) metaReport() any {
 			drifted = append(drifted, info.Qualified)
 		}
 	}
+	// Served is what the front door holds, not what the catalogue lists:
+	// a failed resolve fails closed and serves none, and a config that
+	// stops loading keeps the previous surface serving. Only the front
+	// door knows which, so ask it.
+	served := 0
+	if l.fd != nil {
+		served = l.fd.Served()
+	}
 	report := map[string]any{
 		"mode":      l.mode,
 		"listen":    l.listen,
 		"backends":  backends,
 		"approved":  approved,
 		"enabled":   enabled,
+		"served":    served,
 		"requested": reqs,
 		"drifted":   drifted,
 	}
