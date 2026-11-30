@@ -215,7 +215,17 @@ func (s *Server) ServeConn(ctx context.Context, t mcp.Transport) error {
 	if err != nil {
 		return err
 	}
-	return session.Wait()
+	// session.Wait observes only the transport. A stdio client can keep its
+	// pipe open after the owning process is asked to stop, so cancellation
+	// must close the session explicitly. AfterFunc registration is enough —
+	// EOF needs no watcher goroutine of its own.
+	stop := context.AfterFunc(ctx, func() { _ = session.Close() })
+	err = session.Wait()
+	stop()
+	if ctx.Err() != nil {
+		return nil
+	}
+	return err
 }
 
 // addTool registers one resolved tool; the handler closes over its upstream
