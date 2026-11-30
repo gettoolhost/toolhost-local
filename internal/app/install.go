@@ -20,12 +20,9 @@ func Install(cfgPath string, install bool, w io.Writer) error {
 	if err != nil {
 		return err
 	}
-	bin, err := os.Executable()
+	bin, err := stableExecutable()
 	if err != nil {
-		return fmt.Errorf("resolve executable: %w", err)
-	}
-	if resolved, err := filepath.EvalSymlinks(bin); err == nil {
-		bin = resolved
+		return err
 	}
 	if strings.Contains(bin, "go-build") || strings.Contains(bin, "/tmp/go") {
 		fmt.Fprintf(w, "warning: %s looks like a go run temp binary — build first (go build -o toolhost ./cmd/toolhost)\n", bin)

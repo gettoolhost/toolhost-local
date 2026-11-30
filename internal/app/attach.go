@@ -21,6 +21,66 @@ import (
 // the agents' own local > project > user precedence.
 const entryName = "local-gateway"
 
+// stableExecutable is the binary path that survives an upgrade. It starts
+// from os.Executable() and resolves symlinks, as both attach and install
+// always have; a package-manager layout can then make that resolved path
+// versioned (a Homebrew cask's Caskroom/<version>/toolhost) and a later
+// upgrade replaces it. When the same file is reachable as "toolhost" on
+// PATH, the PATH entry is the stable name the package manager keeps, so
+// that is what client configs and service units record.
+func stableExecutable() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", fmt.Errorf("resolve executable: %w", err)
+	}
+	return stableExecutableAt(exe, os.Getenv("PATH")), nil
+}
+
+// stableExecutableAt is stableExecutable's testable core: resolve exe to
+// its real path, then prefer a PATH entry that resolves to that same file.
+// Anything else keeps the resolved path, so go run temp binaries and an
+// unrelated toolhost on PATH behave exactly as before.
+func stableExecutableAt(exe, pathEnv string) string {
+	resolved := exe
+	if r, err := filepath.EvalSymlinks(exe); err == nil {
+		resolved = r
+	}
+	// This is exec.LookPath's "toolhost" search with the PATH injected:
+	// the first entry that is the same file as the resolved binary is the
+	// package manager's stable name. An unrelated toolhost or a temp
+	// build is not, so those keep the resolved path.
+	for _, dir := range filepath.SplitList(pathEnv) {
+		// A relative entry ("" and "." included) names whatever folder the
+		// client happens to start in, so it is never a stable name — Go's
+		// own LookPath refuses such results for the same reason.
+		if !filepath.IsAbs(dir) {
+			continue
+		}
+		entry := filepath.Join(dir, "toolhost")
+		info, err := os.Stat(entry)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		// LookPath only trusts what the shell could run.
+		if runtime.GOOS != "windows" && info.Mode()&0o111 == 0 {
+			continue
+		}
+		real, err := filepath.EvalSymlinks(entry)
+		if err != nil {
+			continue
+		}
+		if sameFile(real, resolved) {
+			return entry
+		}
+	}
+	return resolved
+}
+
+// sameFile compares two absolute paths once cleaned.
+func sameFile(a, b string) bool {
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
 // Attach registers the gateway with an MCP client — the last mile of
 // install. File-backed clients get an ownership-preserving, compare-and-
 // swap merge of the mcpServers map; CLI-backed clients get their `mcp add`
@@ -51,12 +111,9 @@ func Attach(cfgPath, client string, stdio, project, printOnly, dryRun bool, w io
 			return fmt.Errorf("attach needs the gateway token: %w", err)
 		}
 	}
-	bin, err := os.Executable()
+	bin, err := stableExecutable()
 	if err != nil {
-		return fmt.Errorf("resolve executable: %w", err)
-	}
-	if resolved, err := filepath.EvalSymlinks(bin); err == nil {
-		bin = resolved
+		return err
 	}
 
 	if printOnly || client == "json" {
