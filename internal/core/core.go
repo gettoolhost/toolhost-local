@@ -9,14 +9,57 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"runtime/debug"
+	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // Version is the single source for what the binary reports to MCP clients.
-// Release builds stamp it: -ldflags "-X .../internal/core.Version=vX.Y.Z".
-var Version = "0.0.4"
+// Release builds stamp it: -ldflags "-X .../internal/core.Version=X.Y.Z".
+// The constant-shaped initial value is deliberate: ldflags -X cannot replace
+// a value whose initializer makes a function call.
+var Version = ""
+
+func init() {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		info = nil
+	}
+	Version = resolveVersion(Version, info)
+}
+
+// resolveVersion chooses the reported version. A linker-stamped value always
+// wins; otherwise module builds know their own version, while a source build
+// is honestly development rather than whichever release constant happened to
+// be left behind. The short revision is enough to find the commit without
+// putting forty hex characters into every MCP handshake.
+func resolveVersion(stamped string, info *debug.BuildInfo) string {
+	if stamped != "" {
+		return stamped
+	}
+	if info == nil {
+		return "dev"
+	}
+	// go install stamps the module version (v0.0.5 → "0.0.5"). A build in a
+	// git checkout gets Go's pseudo-version, such as 0.0.6-0.<time>-<rev>,
+	// which sorts after the last tag and names the commit (+dirty if edited).
+	if version := info.Main.Version; version != "" && version != "(devel)" {
+		return strings.TrimPrefix(version, "v")
+	}
+	for _, setting := range info.Settings {
+		if setting.Key != "vcs.revision" || setting.Value == "" {
+			continue
+		}
+		revision := setting.Value
+		if len(revision) > 7 {
+			revision = revision[:7]
+		}
+		return "dev+" + revision
+	}
+	return "dev"
+}
 
 // Upstream is one connected backend MCP server — the driven port every
 // backend adapter implements.
