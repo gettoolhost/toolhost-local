@@ -13,7 +13,7 @@
 <p align="center">
   <a href="https://github.com/gettoolhost/toolhost-local/actions/workflows/ci.yml"><img src="https://github.com/gettoolhost/toolhost-local/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/gettoolhost/toolhost-local/releases"><img src="https://img.shields.io/github/v/release/gettoolhost/toolhost-local?label=release&color=1e4431" alt="Release"></a>
-  <img src="https://img.shields.io/badge/Go-1.26.11-1e4431" alt="Go 1.26.11">
+  <img src="https://img.shields.io/badge/Go-1.27.4-1e4431" alt="Go 1.27.4">
   <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-1e4431" alt="MIT licence"></a>
 </p>
 
@@ -56,7 +56,7 @@ curl -fsSL https://raw.githubusercontent.com/gettoolhost/toolhost-local/main/ins
 # or Homebrew
 brew install gettoolhost/tap/toolhost
 
-# or from source, with Go 1.26.11+
+# or from source, with Go 1.27.4+
 git clone https://github.com/gettoolhost/toolhost-local && cd toolhost-local
 go build -o toolhost ./cmd/toolhost
 ```
